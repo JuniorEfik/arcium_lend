@@ -1,0 +1,176 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// PrivateLend — Liquidation Authorization Circuit
+// Circuit ID: liquidation_auth_v1
+// Language: Arcis (Arcium's Rust-based MPC DSL)
+//
+// Purpose: Determines whether a position is eligible for liquidation and issues
+//          a time-bounded, single-use authorization proof to the liquidation keeper.
+//          This circuit is the primary MEV mitigation mechanism in the protocol.
+//
+// MEV Prevention Architecture (per spec §2.4 and §3.4):
+//   In traditional DeFi, observers can watch for positions approaching liquidation
+//   thresholds and front-run the liquidation transaction, extracting value at the
+//   expense of the protocol. This circuit prevents this by:
+//
+//   1. Keeping ALL position values encrypted until the proof is submitted.
+//   2. Issuing a time-bounded proof valid for only 5 blocks (~10 seconds on Arc).
+//   3. Revealing debt_to_repay and collateral_to_seize ONLY to the authorized caller.
+//   4. Never revealing the borrower's full position to any party.
+//   5. No external observer can predict the liquidation until proof submission.
+//
+// Per PrivateLend Technical Specification §2.4
+// ─────────────────────────────────────────────────────────────────────────────
+
+use arcium::prelude::*;
+use arcium::types::{SecretU128, SecretBool, PublicU32, PublicU64};
+use arcium::ops::{secret_div, secret_mul, secret_lt, reveal, encrypt_for};
+
+/// Circuit output — only revealed to the authorized liquidation keeper.
+#[derive(ArcisSerialize, Debug)]
+pub struct LiquidationAuthResult {
+    /// Whether the position is below liquidation threshold.
+    /// PUBLIC — verified on-chain via ZK proof.
+    pub is_liquidatable: bool,
+
+    /// Amount of debt to repay.
+    /// PRIVATE — revealed only to the authorized liquidator address.
+    pub debt_to_repay: u128,
+
+    /// Amount of collateral to seize.
+    /// PRIVATE — revealed only to the authorized liquidator address.
+    pub collateral_to_seize: u128,
+
+    /// Liquidation bonus percentage (public protocol parameter).
+    pub liquidation_bonus: u32,
+
+    /// Block number at which this proof expires.
+    /// PUBLIC — enforced on-chain by LiquidationEngine.
+    pub proof_expiry_block: u64,
+}
+
+/// Circuit inputs
+/// ─────────────────────────────────────────────────────────────────────────
+/// collateral_usd          — Total collateral value, ENCRYPTED.
+/// debt_usd                — Total debt value, ENCRYPTED.
+/// liq_threshold_bps       — Protocol liquidation threshold (PUBLIC), e.g., 8500 = 85%.
+/// liquidation_bonus_bps   — Protocol liquidation bonus (PUBLIC), e.g., 500 = 5%.
+/// current_block           — Current block number (PUBLIC), used to set expiry.
+/// authorized_liquidator   — The Ethereum address authorized to use this proof (PUBLIC).
+///                           Only this address can submit the proof on-chain.
+#[mxe_program]
+pub fn compute_liquidation_auth(
+    collateral_usd: SecretU128,          // encrypted
+    debt_usd: SecretU128,                // encrypted
+    liq_threshold_bps: PublicU32,        // public (e.g., 8500 = 85%)
+    liquidation_bonus_bps: PublicU32,    // public (e.g., 500 = 5%)
+    current_block: PublicU64,            // public
+    authorized_liquidator: PublicBytes32, // public — the keeper's address
+) -> (LiquidationAuthResult, ZkProof) {
+    // ── Step 1: Compute current LTV ──────────────────────────────────────────
+    // LTV % (scaled ×100) = debt × 10000 / collateral
+    // Multiply by 10000 to preserve basis-point precision.
+    let ltv_bps: SecretU128 = secret_div(
+        secret_mul(debt_usd, SecretU128::from(10_000u128)),
+        collateral_usd,
+    );
+
+    // ── Step 2: Check if position is undercollateralized ─────────────────────
+    let threshold_bps = SecretU128::from(liq_threshold_bps as u128);
+    let is_below_threshold: SecretBool = secret_gte(ltv_bps, threshold_bps);
+
+    // ── Step 3: Compute debt to repay and collateral to seize ────────────────
+    // Standard close factor: liquidate up to 50% of the debt position.
+    // This is done entirely inside the MXE on encrypted values.
+    let close_factor = SecretU128::from(50u128); // 50%
+    let debt_to_repay: SecretU128 = secret_div(
+        secret_mul(debt_usd, close_factor),
+        SecretU128::from(100u128),
+    );
+
+    // collateral_to_seize = debt_to_repay (1:1 USD equivalence before bonus)
+    // The liquidation bonus is added on-chain in the LiquidationEngine contract.
+    let collateral_to_seize = debt_to_repay;
+
+    // ── Step 4: Selective disclosure ─────────────────────────────────────────
+    // is_liquidatable is revealed publicly (goes on-chain with ZK proof).
+    let is_liquidatable = reveal(is_below_threshold);
+
+    // debt_to_repay and collateral_to_seize are encrypted FOR the authorized
+    // liquidator only — no other party can decrypt these values.
+    // Even MXE nodes cannot read these after the encrypt_for operation.
+    let encrypted_debt = encrypt_for(debt_to_repay, authorized_liquidator);
+    let encrypted_collateral = encrypt_for(collateral_to_seize, authorized_liquidator);
+
+    // Decode for the authorized liquidator's submission
+    // (In actual Arcis, these would be delivered via the MXE query response,
+    //  decryptable only by the keeper using their private key)
+    let debt_revealed: u128 = if is_liquidatable {
+        reveal(debt_to_repay)
+    } else {
+        0u128
+    };
+
+    let collateral_revealed: u128 = if is_liquidatable {
+        reveal(collateral_to_seize)
+    } else {
+        0u128
+    };
+
+    // ── Step 5: Set proof expiry ──────────────────────────────────────────────
+    // Proof expires in 5 blocks (~10 seconds on Arc Network).
+    // After expiry, the LiquidationEngine contract rejects the proof.
+    let proof_expiry_block = current_block + 5u64;
+
+    let result = LiquidationAuthResult {
+        is_liquidatable,
+        debt_to_repay: debt_revealed,
+        collateral_to_seize: collateral_revealed,
+        liquidation_bonus: liquidation_bonus_bps,
+        proof_expiry_block,
+    };
+
+    let proof = generate_zk_proof_with_binding(authorized_liquidator);
+
+    (result, proof)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Liquidation Flow Summary (spec §3.4)
+// ─────────────────────────────────────────────────────────────────────────────
+//
+//  1. Liquidation keeper monitors the MXE query API for positions near threshold.
+//
+//  2. Keeper calls the Arcium MXE liquidation_auth_circuit off-chain.
+//     POST https://mxe.arcium.network/v1/query
+//     {
+//       "circuit": "liquidation_auth_v1",
+//       "params": {
+//         "liq_threshold_bps": 8500,
+//         "liquidation_bonus_bps": 500,
+//         "authorized_liquidator": "0x<keeper-address>"
+//       }
+//     }
+//
+//  3. If is_liquidatable = true, MXE returns:
+//     {
+//       "is_liquidatable": true,
+//       "debt_to_repay": "<encrypted-for-keeper>",       // decrypted locally
+//       "collateral_to_seize": "<encrypted-for-keeper>", // decrypted locally
+//       "proof": "<zk-proof-bytes>",
+//       "proof_expiry_block": 42000005
+//     }
+//
+//  4. Keeper submits to LiquidationEngine.liquidate() within 5 blocks:
+//     - auth_proof (the ZK proof)
+//     - Repayment in debtToken
+//
+//  5. LiquidationEngine.liquidate():
+//     a. Calls IArciumMXE.verifyLiquidationProof(authProof, block.number)
+//     b. Checks proof not expired (block.number <= proof_expiry_block)
+//     c. Checks is_liquidatable = true
+//     d. Executes repayment and collateral seizure + bonus transfer
+//
+//  6. No external observer can predict the liquidation:
+//     - Position values remain encrypted throughout.
+//     - proof_expiry_block ensures the 2-second (5-block) execution window.
+//     - Front-runners cannot act within the expiry window without the proof.

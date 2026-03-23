@@ -1,0 +1,56 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* Arcium RTG–inspired theme */
+  --arcium-teal: #14b8a6;
+  --arcium-cyan: #06b6d4;
+  --arcium-teal-dim: rgba(20, 184, 166, 0.15);
+  --bg-primary: #0a0a0f;
+  --bg-secondary: #111118;
+  --bg-tertiary: #18181f;
+  --bg-glass: rgba(17, 17, 24, 0.85);
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-accent: rgba(20, 184, 166, 0.3);
+  --background: var(--bg-primary);
+  --foreground: var(--text-primary);
+}
+
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  color: var(--foreground);
+  background: var(--bg-primary);
+  font-family: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+}
+
+button:focus-visible,
+a:focus-visible,
+[role="button"]:focus-visible {
+  outline: 2px solid var(--arcium-teal);
+  outline-offset: 2px;
+}
+
+/* Wallet adapter */
+.wallet-adapter-modal-wrapper {
+  background: var(--bg-secondary) !important;
+  border: 1px solid var(--border-subtle);
+  border-radius: 1rem;
+}
+
+.wallet-adapter-button {
+  background: linear-gradient(135deg, var(--arcium-teal), var(--arcium-cyan)) !important;
+  color: var(--bg-primary) !important;
+  border-radius: 0.5rem !important;
+  font-weight: 600 !important;
+}
+
+.wallet-adapter-button:hover {
+  opacity: 0.95 !important;
+}

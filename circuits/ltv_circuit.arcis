@@ -1,0 +1,116 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// PrivateLend — LTV Calculation Circuit
+// Circuit ID: ltv_circuit_v1
+// Language: Arcis (Arcium's Rust-based MPC DSL)
+//
+// Purpose: Computes Loan-to-Value ratio from encrypted collateral and debt values.
+//          Outputs an LTV tier (SAFE / WARNING / CRITICAL) without revealing
+//          raw collateral or debt values.
+//
+// Per PrivateLend Technical Specification §2.2
+// ─────────────────────────────────────────────────────────────────────────────
+
+use arcium::prelude::*;
+use arcium::types::{SecretU128, PublicU32};
+use arcium::ops::{secret_div, secret_mul, secret_gte, reveal};
+
+/// Public output enum — the only value that ever leaves the MXE.
+/// Smart contract verifies ZK proof then reads this enum.
+#[derive(ArcisSerialize, PartialEq, Debug)]
+pub enum LtvStatus {
+    Safe,     // LTV < warning threshold
+    Warning,  // LTV >= warning threshold AND < critical threshold
+    Critical, // LTV >= critical threshold (at risk of liquidation)
+}
+
+/// Circuit inputs
+/// ─────────────────────────────────────────────────────────────────────────
+/// collateral_usd   — Total collateral value in USD, scaled by 1e6.
+///                    Encrypted with user's public key via threshold encryption.
+///                    NO single MXE node sees this value in plaintext.
+///
+/// debt_usd         — Total outstanding debt in USD, scaled by 1e6.
+///                    Encrypted with user's public key.
+///
+/// ltv_warning      — Protocol parameter: warning threshold as integer % (e.g., 75).
+///                    PUBLIC — set by protocol governance, not encrypted.
+///
+/// ltv_critical     — Protocol parameter: critical threshold (e.g., 85).
+///                    PUBLIC — set by protocol governance, not encrypted.
+#[mxe_program]
+pub fn compute_ltv(
+    collateral_usd: SecretU128,   // encrypted
+    debt_usd: SecretU128,         // encrypted
+    ltv_warning: PublicU32,       // public protocol parameter
+    ltv_critical: PublicU32,      // public protocol parameter
+) -> (LtvStatus, ZkProof) {
+    // ── All operations on SecretU128 are MPC-computed across Arx nodes ──────
+    // No single node has the plaintext values at any point.
+
+    // LTV % = (debt / collateral) × 100
+    // Scaled: debt_usd × 100 / collateral_usd
+    let ltv_pct: SecretU128 = secret_div(
+        secret_mul(debt_usd, SecretU128::from(100u128)),
+        collateral_usd,
+    );
+
+    // Threshold comparisons return encrypted booleans
+    // These booleans are NEVER revealed — only the final branch outcome is.
+    let is_critical: SecretBool = secret_gte(ltv_pct, SecretU128::from(ltv_critical as u128));
+    let is_warning: SecretBool  = secret_gte(ltv_pct, SecretU128::from(ltv_warning as u128));
+
+    // reveal() discloses ONLY the selected branch — not any intermediate values.
+    // A ZK proof of correct execution is generated alongside the output.
+    let status = if reveal(is_critical) {
+        LtvStatus::Critical
+    } else if reveal(is_warning) {
+        LtvStatus::Warning
+    } else {
+        LtvStatus::Safe
+    };
+
+    // The ZK proof is bundled with the output and verified on-chain by the
+    // PrivateLendingPool contract before any state change occurs.
+    let proof = generate_zk_proof();
+
+    (status, proof)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Circuit Output Specification
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Output: One of three public enum variants:
+//   LtvStatus::Safe     → No action required
+//   LtvStatus::Warning  → OpenClaw agent sends WARNING alert (HF in [1.3, 1.5))
+//   LtvStatus::Critical → OpenClaw agent triggers auto-repay or emergency exit
+//
+// ZK Proof: Attached to every output.
+//   Verified on-chain by IArciumMXE.verifyProof() before any lending operation.
+//   Proof is bound to the specific circuit ID: keccak256("ltv_circuit_v1")
+//
+// Privacy guarantees:
+//   - Raw collateral_usd and debt_usd values are NEVER revealed.
+//   - ltv_pct intermediate value is NEVER revealed.
+//   - Only the LtvStatus enum variant leaves the MXE.
+//
+// MXE Query API usage:
+//   POST https://mxe.arcium.network/v1/query
+//   {
+//     "circuit": "ltv_circuit_v1",
+//     "inputs": {
+//       "collateral_usd": "<base64-encrypted-value>",
+//       "debt_usd": "<base64-encrypted-value>"
+//     },
+//     "params": {
+//       "ltv_warning": 75,
+//       "ltv_critical": 85
+//     }
+//   }
+//
+//   Response:
+//   {
+//     "status": "Safe" | "Warning" | "Critical",
+//     "proof": "<zk-proof-bytes-base64>",
+//     "commitment": "<pedersen-commitment-hex>"
+//   }

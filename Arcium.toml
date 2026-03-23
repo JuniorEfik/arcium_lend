@@ -1,0 +1,8 @@
+# Cluster offsets for non-localnet testing
+# Devnet has only cluster 456 (see docs)
+
+[clusters.devnet]
+offset = 456
+
+[programs.devnet]
+lending_pool = "4fMBTcsgoRbQbeLAF75JPieq1UaYqdwhLYCtLXnZJP4A"

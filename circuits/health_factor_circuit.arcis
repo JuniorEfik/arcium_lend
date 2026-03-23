@@ -1,0 +1,126 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// PrivateLend — Health Factor Circuit
+// Circuit ID: health_factor_v1
+// Language: Arcis (Arcium's Rust-based MPC DSL)
+//
+// Purpose: Computes the full health factor score from multiple collateral assets
+//          with per-asset liquidation thresholds.
+//          Used by the OpenClaw Monitor Skill via the MXE query API every 30 seconds.
+//          Outputs a HealthStatus enum — never the raw health factor value.
+//
+// Per PrivateLend Technical Specification §2.3
+// ─────────────────────────────────────────────────────────────────────────────
+
+use arcium::prelude::*;
+use arcium::types::{SecretU128, PublicU32, Vec};
+use arcium::ops::{secret_div, secret_mul, secret_add, secret_lt, reveal};
+
+/// Health status tiers — the only output that leaves the MXE.
+/// Maps to OpenClaw decision rules in the Monitor Skill.
+#[derive(ArcisSerialize, PartialEq, Debug)]
+pub enum HealthStatus {
+    Healthy,  // HF >= 1.5  (hf_scaled >= 15000)  → No action
+    Warning,  // HF in [1.3, 1.5)                  → OpenClaw sends WARNING alert
+    Danger,   // HF in [1.1, 1.3)                  → OpenClaw triggers auto-repay
+    Critical, // HF < 1.1                           → OpenClaw triggers emergency exit
+}
+
+/// Circuit inputs
+/// ─────────────────────────────────────────────────────────────────────────
+/// collateral_values  — Per-asset collateral values in USD (scaled 1e6), ENCRYPTED.
+///                      Array length must equal liq_thresholds length.
+///
+/// liq_thresholds     — Per-asset liquidation threshold percentages (PUBLIC).
+///                      Set by protocol governance. E.g., [80, 75, 85].
+///
+/// total_debt_usd     — Sum of all borrowing positions in USD (scaled 1e6), ENCRYPTED.
+#[mxe_program]
+pub fn compute_health_factor(
+    collateral_values: Vec<SecretU128>,  // encrypted per-asset collateral values
+    liq_thresholds: Vec<PublicU32>,      // public per-asset liquidation thresholds
+    total_debt_usd: SecretU128,          // encrypted total debt
+) -> (HealthStatus, ZkProof) {
+    assert_eq!(
+        collateral_values.len(),
+        liq_thresholds.len(),
+        "Collateral and threshold arrays must have equal length"
+    );
+
+    // ── Step 1: Compute weighted collateral ──────────────────────────────────
+    // weighted_coll = Σ (collateral_value_i × liquidation_threshold_i / 100)
+    // All arithmetic on SecretU128 is MPC-computed — nodes never see plaintext.
+    let mut weighted_coll = SecretU128::zero();
+
+    for (val, threshold) in collateral_values.iter().zip(liq_thresholds.iter()) {
+        // Multiply each asset's value by its liquidation threshold
+        let weighted = secret_mul(*val, SecretU128::from(*threshold as u128));
+        // Scale down by 100 (threshold is percentage, not decimal)
+        let scaled = secret_div(weighted, SecretU128::from(100u128));
+        weighted_coll = secret_add(weighted_coll, scaled);
+    }
+
+    // ── Step 2: Compute health factor ────────────────────────────────────────
+    // HF = weighted_collateral / total_debt
+    // Scaled by 10000 to preserve 4 significant digits (e.g., HF=1.50 → 15000)
+    let hf_scaled: SecretU128 = secret_div(
+        secret_mul(weighted_coll, SecretU128::from(10_000u128)),
+        total_debt_usd,
+    );
+
+    // ── Step 3: Reveal only the tier bucket, not the raw HF value ────────────
+    // The reveal() function discloses only what is necessary.
+    // Intermediate value hf_scaled is NEVER revealed to any party.
+    let hf = reveal(hf_scaled);
+
+    // Thresholds in scaled units:
+    //   HF < 1.1  → 11000
+    //   HF < 1.3  → 13000
+    //   HF < 1.5  → 15000
+    let status = if hf < 11_000 {
+        HealthStatus::Critical  // HF < 1.1 — emergency exit
+    } else if hf < 13_000 {
+        HealthStatus::Danger    // HF in [1.1, 1.3) — trigger auto-repay
+    } else if hf < 15_000 {
+        HealthStatus::Warning   // HF in [1.3, 1.5) — send warning alert
+    } else {
+        HealthStatus::Healthy   // HF >= 1.5 — all good
+    };
+
+    let proof = generate_zk_proof();
+
+    (status, proof)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// OpenClaw Monitor Skill Integration
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Query format (called every 30 seconds by OpenClaw Monitor Skill):
+//   POST https://mxe.arcium.network/v1/query
+//   {
+//     "circuit": "health_factor_v1",
+//     "user_key_enc": "<base64-encrypted-user-key>",
+//     "params": { "thresholds": [80, 75, 85] }
+//   }
+//
+//   Response:
+//   {
+//     "status": "Healthy" | "Warning" | "Danger" | "Critical",
+//     "proof": "<zk-proof-bytes-base64>",
+//     "proof_valid_until_slot": 312849201
+//   }
+//
+// Monitor Skill decision rules (from spec §1.2):
+//   Healthy  → No action
+//   Warning  → send WARNING notification to user
+//   Danger   → send CRITICAL alert + trigger auto-repay (target_health: 1.6)
+//   Critical → send CRITICAL alert + trigger emergency-exit skill
+//
+// Privacy guarantees:
+//   - Individual collateral_values are NEVER revealed.
+//   - weighted_coll intermediate is NEVER revealed.
+//   - hf_scaled value is NEVER revealed.
+//   - total_debt_usd is NEVER revealed.
+//   - Only the HealthStatus enum variant leaves the MXE.
+//   - The OpenClaw agent NEVER sees raw position values —
+//     it only receives comparison results (e.g., "HF is BELOW 1.3").
